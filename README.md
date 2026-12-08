@@ -16,9 +16,15 @@ ReclaimX is a full-stack campus lost-and-found web portal designed to help stude
 
   * **Registered Users:** File lost/found reports with client-side WebP compression, manage outgoing/incoming ownership claims, and mark items as claimed.
 
-  * **System Admins:** Promote/demote users in the Admin Directory, audit claim logs (with repeated-rejection spam flags), resolve matched pairs, and export filtered records to CSV.
+  * **System Admins:** Promote/demote users in the Admin Directory, audit claim logs (with repeated-rejection spam flags), resolve matched pairs, review user feedback, and export filtered records to CSV.
 
-* **Smart Attribute Cross-Matcher & Similar Reports:** Automatically calculates weighted similarity scores across **Item Type (40%)**, **Color (30%)**, **Location (30%)**, and **Shared Keywords (+20%)** to surface high-confidence lost-and-found matches.
+* **Smart Attribute Cross-Matcher & Instant SMTP Alerts:** Automatically calculates weighted similarity scores across **Item Type (40%)**, **Color (30%)**, **Location (30%)**, and **Shared Keywords (+20%)** to surface high-confidence lost-and-found matches, and automatically sends SMTP email notifications when a new submission matches an active report ($\ge 65\%$).
+
+* **Campus Heroes Leaderboard & Karma Points:** Awards **+50 Karma Points** and tier badges (*First Responder*, *Eagle Eye*, *Guardian of HITAM*) to finders upon every verified 4-digit PIN handover, spotlighting top contributors on the Dashboard.
+
+* **Shareable Noticeboard Posters & Personal Asset QR Stickers:** Generates downloadable high-contrast PNG posters with embedded QR codes for sharing on WhatsApp groups and noticeboards, plus personal **Asset QR Stickers** (`#asset-USERID`) students can attach to calculators, laptops, or notebooks to receive instant alerts without exposing their phone numbers.
+
+* **Feedback & 5-Star Experience Rating System:** Built-in interactive 5-star rating and suggestion modal allowing students to share feedback directly with system administrators.
 
 * **Buffering Overlays, Skeleton Loaders & Live UTC Sync:** Displays a delayed glassmorphic buffering overlay, inline button spinners, and animated feed skeleton cards during network requests, with UTC-aligned timestamps across PHP and MySQL.
 
@@ -32,14 +38,16 @@ ReclaimX is a full-stack campus lost-and-found web portal designed to help stude
 
 * **Backend:** PHP 8+ (RESTful JSON API with `HttpOnly`/`SameSite` sessions, CSRF token protection, and native TLS/STARTTLS SMTP delivery)
 
-* **Database:** MySQL / MariaDB (`PDO` with native prepared statements)
+* **Database:** MySQL / MariaDB (`PDO` with native prepared statements and automatic schema enhancement)
 
 ## 📂 Project Structure
 
 ```text
 reclaimx/
-├── index.html              # Single-page responsive frontend UI, buffering helpers & client logic
-├── api.php                 # Hardened REST API (Auth, OTP, Blind Claims, Handover PINs, Items CRUD)
+├── index.html              # Single-page responsive frontend UI, poster/QR generators & client logic
+├── api.php                 # Hardened REST API (Auth, OTP, Blind Claims, Handover PINs, Karma, Smart Alerts)
+├── logo.png                # Site icon & favicon
+├── sitemap.xml             # Search engine sitemap
 ├── config.example.php      # Safe template for DB, Admin Secret, and SMTP constants
 ├── config.php              # Real DB, Admin Secret, and SMTP credentials (ignored in Git)
 ├── schema.sql              # MySQL database schema (users, items, and claims tables)
@@ -64,7 +72,7 @@ reclaimx/
 
    * Open `http://localhost/phpmyadmin/`
 
-   * Run or import `schema.sql` to create `reclaimx_db` along with the `users`, `items`, and `claims` tables.
+   * Run or import `schema.sql` to create `reclaimx_db` along with the `users`, `items`, and `claims` tables (additional Karma columns and the `feedback` table are auto-created by `api.php` on first run).
 
 4. **Configure `config.php`:**
    Copy `config.example.php` to `config.php` and fill in your local database and SMTP credentials:
@@ -94,7 +102,7 @@ reclaimx/
 
 2. Create `config.php` locally with your InfinityFree MySQL credentials, a strong `ADMIN_SECRET`, and your external SMTP credentials.
 
-3. Upload `index.html`, `api.php`, `config.php`, and `uploads/.htaccess` into your site's `htdocs/` directory.
+3. Upload `index.html`, `api.php`, `logo.png`, `sitemap.xml`, `config.php`, and `uploads/.htaccess` into your site's `htdocs/` directory.
 
 ## 🔒 Security & Git Hygiene
 

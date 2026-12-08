@@ -35,6 +35,29 @@ try {
 }
 
 /* ============================================================
+   SCHEMA AUTO-MIGRATION (KARMA / LEADERBOARD & FEEDBACK)
+   ============================================================ */
+function ensurePortalEnhancements(PDO $pdo): void {
+    static $checked = false;
+    if ($checked) return;
+    $checked = true;
+
+    try {
+        $cols = $pdo->query("SHOW COLUMNS FROM users")->fetchAll(PDO::FETCH_COLUMN);
+        if (!in_array('karma_points', $cols, true)) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN karma_points INT NOT NULL DEFAULT 0");
+        }
+        if (!in_array('reunited_count', $cols, true)) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN reunited_count INT NOT NULL DEFAULT 0");
+        }
+    } catch (Throwable $e) {
+        // Ignore if already exists or restricted
+    }
+}
+
+ensurePortalEnhancements($pdo);
+
+/* ============================================================
    SECURITY & HELPER FUNCTIONS
    ============================================================ */
 if (empty($_SESSION['csrf_token'])) {
@@ -85,6 +108,116 @@ function getClientIp(): string {
         return substr(trim($parts[0]), 0, 45);
     }
     return substr($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0', 0, 45);
+}
+
+function getPortalBaseUrl(): string {
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    $host   = $_SERVER['HTTP_HOST'] ?? 'reclaimx.infinityfreeapp.com';
+    $dir    = rtrim(dirname($_SERVER['SCRIPT_NAME'] ?? '/api.php'), '/\\');
+    return "{$scheme}://{$host}{$dir}/";
+}
+
+/* ============================================================
+   SMART MATCH SCORING & INSTANT SMTP ALERTS (#2)
+   ============================================================ */
+function serverStringSimilarity(string $a, string $b): float {
+    $a = strtolower(trim($a));
+    $b = strtolower(trim($b));
+    if ($a === '' || $b === '') return 0.0;
+    if ($a === $b) return 1.0;
+    $maxLen = max(strlen($a), strlen($b));
+    if ($maxLen === 0) return 0.0;
+    $dist = levenshtein(substr($a, 0, 255), substr($b, 0, 255));
+    return max(0.0, 1.0 - ($dist / $maxLen));
+}
+
+function serverTokenize(string $text): array {
+    $clean = preg_replace('/[^a-z0-9\s]/', ' ', strtolower($text));
+    $parts = preg_split('/\s+/', trim((string)$clean)) ?: [];
+    return array_values(array_unique(array_filter($parts, static fn(string $t): bool => strlen($t) > 2)));
+}
+
+function computeServerMatchScore(array $lost, array $found): int {
+    $score = 0;
+
+    $itemSim = serverStringSimilarity((string)($lost['item'] ?? ''), (string)($found['item'] ?? ''));
+    if ($itemSim > 0.6) {
+        $score += (int)round(40 * $itemSim);
+    }
+
+    $colorSim = serverStringSimilarity((string)($lost['color'] ?? ''), (string)($found['color'] ?? ''));
+    if ($colorSim > 0.6) {
+        $score += (int)round(30 * $colorSim);
+    }
+
+    $locSim = serverStringSimilarity((string)($lost['location'] ?? ''), (string)($found['location'] ?? ''));
+    if ($locSim > 0.6) {
+        $score += (int)round(30 * $locSim);
+    }
+
+    $lostTokens  = serverTokenize((string)($lost['title'] ?? '') . ' ' . (string)($lost['description'] ?? ''));
+    $foundTokens = serverTokenize((string)($found['title'] ?? '') . ' ' . (string)($found['description'] ?? ''));
+    if ($lostTokens && $foundTokens) {
+        $inter = count(array_intersect($lostTokens, $foundTokens));
+        $union = count(array_unique(array_merge($lostTokens, $foundTokens)));
+        if ($union > 0) {
+            $jacc = $inter / $union;
+            if ($jacc > 0.1) {
+                $score += min(20, (int)round($jacc * 100));
+            }
+        }
+    }
+
+    return min(100, $score);
+}
+
+function notifySmartMatchCandidates(PDO $pdo, array $newItem): void {
+    $newId   = (int)$newItem['id'];
+    $newType = (string)$newItem['type'];
+    $oppType = ($newType === 'found') ? 'lost' : 'found';
+    $baseUrl = getPortalBaseUrl();
+
+    $stmt = $pdo->prepare("
+        SELECT id, user_id, title, item, color, location, description, reporter_name, reporter_email
+        FROM items
+        WHERE type = ? AND status = 'active' AND id <> ?
+        ORDER BY created_at DESC
+        LIMIT 150
+    ");
+    $stmt->execute([$oppType, $newId]);
+    $candidates = $stmt->fetchAll();
+
+    foreach ($candidates as $cand) {
+        // Don't email a user about their own opposite report
+        if (!empty($newItem['user_id']) && (int)$cand['user_id'] === (int)$newItem['user_id']) {
+            continue;
+        }
+        $lost  = ($newType === 'lost') ? $newItem : $cand;
+        $found = ($newType === 'found') ? $newItem : $cand;
+        $score = computeServerMatchScore($lost, $found);
+
+        if ($score >= 65 && !empty($cand['reporter_email'])) {
+            $targetId = ($newType === 'found') ? $newId : (int)$cand['id'];
+            $link     = "{$baseUrl}#item-{$targetId}";
+            $recName  = $cand['reporter_name'] ?: 'Student';
+
+            if ($newType === 'found') {
+                $subject  = "ReclaimX Smart Match ({$score}%): Possible Match for \"{$cand['title']}\"";
+                $bodyText = "Hello {$recName},\r\n\r\n"
+                          . "Our Smart Cross-Matcher detected a {$score}% similarity match for your lost item \"{$cand['title']}\"!\r\n\r\n"
+                          . "Newly Reported Found Item: {$newItem['title']}\r\n"
+                          . "Color: {$newItem['color']} | Location: {$newItem['location']}\r\n\r\n"
+                          . "Open the direct link below to answer the verification question and claim your item:\r\n{$link}";
+            } else {
+                $subject  = "ReclaimX Smart Match ({$score}%): Someone Lost an Item Matching \"{$cand['title']}\"";
+                $bodyText = "Hello {$recName},\r\n\r\n"
+                          . "A student just reported a lost item (\"{$newItem['title']}\") that matches your found report \"{$cand['title']}\" ({$score}% match).\r\n\r\n"
+                          . "View the report on ReclaimX:\r\n{$baseUrl}#item-{$newId}";
+            }
+
+            @sendNotificationMail((string)$cand['reporter_email'], $subject, $bodyText);
+        }
+    }
 }
 
 /* ============================================================
@@ -182,7 +315,6 @@ function sendNotificationMail(string $to, string $subject, string $bodyText): bo
     $fromEmail = defined('SMTP_USER') && SMTP_USER !== '' ? SMTP_USER : ('noreply' . CAMPUS_DOMAIN);
     $fromName  = defined('SMTP_FROM_NAME') ? SMTP_FROM_NAME : 'ReclaimX Campus Portal';
 
-    // Fallback to native mail() if SMTP credentials are not configured yet
     if (!defined('SMTP_HOST') || !defined('SMTP_PASS') || SMTP_PASS === '' || SMTP_PASS === 'xxxx xxxx xxxx xxxx') {
         $headers = "From: {$fromName} <{$fromEmail}>\r\nContent-Type: text/plain; charset=UTF-8\r\n";
         return @mail($to, $subject, $bodyText, $headers);
@@ -277,6 +409,13 @@ if ($method !== 'GET') {
 if ($action === 'me' && $method === 'GET') {
     $u = currentUser();
     if ($u) {
+        $stmt = $pdo->prepare("SELECT karma_points, reunited_count FROM users WHERE id = ?");
+        $stmt->execute([(int)$u['id']]);
+        if ($stats = $stmt->fetch()) {
+            $u['karma_points']   = (int)$stats['karma_points'];
+            $u['reunited_count'] = (int)$stats['reunited_count'];
+            $_SESSION['user']    = $u;
+        }
         $u['csrf_token'] = $_SESSION['csrf_token'];
         respond($u);
     }
@@ -382,7 +521,7 @@ if ($action === 'login' && $method === 'POST') {
     $email    = strtolower(trim((string)($body['email'] ?? '')));
     $password = (string)($body['password'] ?? '');
 
-    $stmt = $pdo->prepare("SELECT id, name, email, password, role FROM users WHERE email = ?");
+    $stmt = $pdo->prepare("SELECT id, name, email, password, role, karma_points, reunited_count FROM users WHERE email = ?");
     $stmt->execute([$email]);
     $user = $stmt->fetch();
 
@@ -393,10 +532,12 @@ if ($action === 'login' && $method === 'POST') {
     session_regenerate_id(true);
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
     $_SESSION['user'] = [
-        'id'    => (int)$user['id'],
-        'name'  => $user['name'],
-        'email' => $user['email'],
-        'role'  => $user['role'],
+        'id'             => (int)$user['id'],
+        'name'           => $user['name'],
+        'email'          => $user['email'],
+        'role'           => $user['role'],
+        'karma_points'   => (int)($user['karma_points'] ?? 0),
+        'reunited_count' => (int)($user['reunited_count'] ?? 0),
     ];
 
     respond([
@@ -435,10 +576,22 @@ if ($action === 'logout' && $method === 'POST') {
     respond(['success' => true]);
 }
 
+/* ---------------- CAMPUS HEROES LEADERBOARD (#1) ---------------- */
+if ($action === 'leaderboard' && $method === 'GET') {
+    $stmt = $pdo->query("
+        SELECT id, name, karma_points, reunited_count
+        FROM users
+        WHERE karma_points > 0 OR reunited_count > 0
+        ORDER BY karma_points DESC, reunited_count DESC, id ASC
+        LIMIT 5
+    ");
+    respond($stmt->fetchAll());
+}
+
 /* ---------------- ADMIN USER & AUDIT MANAGEMENT ---------------- */
 if ($action === 'users' && $method === 'GET') {
     requireAdmin();
-    $stmt = $pdo->query("SELECT id, name, email, role, created_at FROM users ORDER BY id ASC");
+    $stmt = $pdo->query("SELECT id, name, email, role, karma_points, reunited_count, created_at FROM users ORDER BY id ASC");
     respond($stmt->fetchAll());
 }
 
@@ -511,7 +664,6 @@ if ($action === 'submit_claim' && $method === 'POST') {
         respond(['error' => 'You cannot submit a claim on your own report.'], 400);
     }
 
-    // Prevent duplicate active claim from the same user on the same item
     $dup = $pdo->prepare("SELECT id, status FROM claims WHERE item_id = ? AND claimant_id = ? AND status IN ('pending', 'approved')");
     $dup->execute([$itemId, $user['id']]);
     if ($dup->fetch()) {
@@ -524,7 +676,6 @@ if ($action === 'submit_claim' && $method === 'POST') {
     ");
     $ins->execute([$itemId, $user['id'], $answer, getClientIp()]);
 
-    // Notify the finder via SMTP email
     if (!empty($item['reporter_email'])) {
         $finderName = $item['reporter_name'] ?: 'Finder';
         $subject    = "ReclaimX: New Ownership Claim on \"{$item['title']}\"";
@@ -585,7 +736,6 @@ if ($action === 'review_claim' && $method === 'PUT') {
         $pin = str_pad((string)random_int(0, 9999), 4, '0', STR_PAD_LEFT);
         $pdo->beginTransaction();
         try {
-            // Reject any other pending claims on this item
             $rejOthers = $pdo->prepare("UPDATE claims SET status = 'rejected' WHERE item_id = ? AND id <> ? AND status = 'pending'");
             $rejOthers->execute([$row['item_id'], $claimId]);
 
@@ -598,7 +748,6 @@ if ($action === 'review_claim' && $method === 'PUT') {
             respond(['error' => 'Failed to approve claim.'], 500);
         }
 
-        // Email claimant with 4-digit Handover PIN & finder contact info
         if (!empty($row['claimant_email'])) {
             $finderContact = ($row['reporter_name'] ?: 'Finder')
                 . (!empty($row['reporter_email']) ? " ({$row['reporter_email']})" : '')
@@ -669,9 +818,14 @@ if ($action === 'verify_handover' && $method === 'PUT') {
         $upd = $pdo->prepare("UPDATE items SET status = 'resolved', resolved_at = COALESCE(resolved_at, NOW()) WHERE id = ?");
         $upd->execute([$row['item_id']]);
 
-        // Auto-close any remaining pending claims on this item so none are left orphaned
         $closeClaims = $pdo->prepare("UPDATE claims SET status = 'rejected' WHERE item_id = ? AND status = 'pending'");
         $closeClaims->execute([$row['item_id']]);
+
+        // Award +50 Karma Points & increment reunited_count to the finder (#1)
+        if (!empty($row['user_id'])) {
+            $karmaUpd = $pdo->prepare("UPDATE users SET karma_points = karma_points + 50, reunited_count = reunited_count + 1 WHERE id = ?");
+            $karmaUpd->execute([(int)$row['user_id']]);
+        }
 
         $pdo->commit();
     } catch (Throwable $e) {
@@ -679,12 +833,11 @@ if ($action === 'verify_handover' && $method === 'PUT') {
         respond(['error' => 'Failed to complete handover verification.'], 500);
     }
 
-    respond(['success' => true, 'message' => 'Handover verified! Item marked as Claimed.']);
+    respond(['success' => true, 'message' => 'Handover verified! +50 Campus Hero Karma awarded & item marked Claimed.']);
 }
 
-/* ---------------- ITEMS CRUD + 7-DAY IMAGE PURGE ---------------- */
+/* ---------------- ITEMS CRUD + SMART MATCH EMAIL + ASSET QR (#2 & #5) ---------------- */
 if ($action === '' && $method === 'GET') {
-    // Automatically purge images of items claimed more than 7 days ago
     cleanupClaimedImages($pdo);
 
     $user    = currentUser();
@@ -692,14 +845,12 @@ if ($action === '' && $method === 'GET') {
     $userEm  = $user ? strtolower((string)$user['email']) : '';
     $isAdmin = $user && (($user['role'] ?? '') === 'admin');
 
-    // Keep active items at the top and claimed (resolved) items pinned to the bottom
     $stmt = $pdo->query("
         SELECT * FROM items
         ORDER BY (status = 'resolved') ASC, created_at DESC, id DESC
     ");
     $rows = $stmt->fetchAll();
 
-    // Load claims visible to the current logged-in user (as finder, claimant, or admin)
     $claimsByItem = [];
     if ($user) {
         $cStmt = $pdo->query("
@@ -729,40 +880,33 @@ if ($action === '' && $method === 'GET') {
             || ($userEm !== '' && strtolower((string)$item['reporter_email']) === $userEm)
         );
 
-        // Hide contact PII from unauthenticated visitors
         if (!$user) {
             $item['reporter_name']  = null;
             $item['reporter_email'] = null;
             $item['reporter_phone'] = null;
         }
 
-        // Never return image_url for resolved/claimed items
         if ($item['status'] === 'resolved') {
             $item['image_url'] = null;
         }
 
-        // Return secret_question to logged-in users so claimants see the prompt to answer,
-        // while keeping it hidden from logged-out visitors.
         $hasQuestion = !empty(trim((string)($item['secret_question'] ?? '')));
         $item['has_secret_question'] = $hasQuestion;
         if (!$user) {
             unset($item['secret_question']);
         }
 
-        // Attach scoped claims for this item
         $item['claims'] = [];
         if ($user && isset($claimsByItem[$itemId])) {
             foreach ($claimsByItem[$itemId] as $c) {
                 $isClaimant = ((int)$c['claimant_id'] === $userId);
                 if ($isOwner || $isAdmin) {
-                    // Finder sees claimant details & answer, NOT the handover_pin (claimant gives it in person)
                     $finderCopy = $c;
                     if (!$isAdmin) {
                         unset($finderCopy['handover_pin']);
                     }
                     $item['claims'][] = $finderCopy;
                 } elseif ($isClaimant) {
-                    // Claimant sees their own claim status & 4-digit handover PIN once approved
                     $item['claims'][] = $c;
                 }
             }
@@ -786,6 +930,7 @@ if ($action === '' && $method === 'POST') {
     $reporterPhone  = preg_replace('/[^0-9]/', '', (string)($_POST['reporter_phone'] ?? ''));
     $description    = trim((string)($_POST['description'] ?? ''));
     $secretQuestion = ($type === 'found') ? trim((string)($_POST['secret_question'] ?? '')) : '';
+    $assetOwnerId   = (int)($_POST['asset_owner_id'] ?? 0);
 
     if (!in_array($type, ['lost', 'found'], true) || $title === '' || $itemCat === '' || $color === '' || $location === '') {
         respond(['error' => 'Title, item, color, and location are required.'], 400);
@@ -818,7 +963,40 @@ if ($action === '' && $method === 'POST') {
         $imageUrl,
     ]);
 
-    respond(['success' => true, 'id' => (int)$pdo->lastInsertId()], 201);
+    $newItemId = (int)$pdo->lastInsertId();
+
+    // If reported via an Asset QR Sticker scan (#5), notify that registered owner directly via SMTP
+    if ($type === 'found' && $assetOwnerId > 0 && $assetOwnerId !== (int)$user['id']) {
+        $oStmt = $pdo->prepare("SELECT name, email FROM users WHERE id = ?");
+        $oStmt->execute([$assetOwnerId]);
+        if ($ownerRow = $oStmt->fetch()) {
+            $baseUrl  = getPortalBaseUrl();
+            $subject  = "ReclaimX Asset QR Alert: Someone Found Your Belonging (\"{$title}\")!";
+            $bodyText = "Hello {$ownerRow['name']},\r\n\r\n"
+                      . "Someone just scanned your ReclaimX Asset QR Sticker and reported finding your item!\r\n\r\n"
+                      . "Item: {$title}\r\n"
+                      . "Location Found: {$location}\r\n"
+                      . "Reported By: {$reporterName}\r\n\r\n"
+                      . "Log in to ReclaimX to verify ownership and get your 4-digit Handover PIN:\r\n{$baseUrl}#item-{$newItemId}";
+            @sendNotificationMail((string)$ownerRow['email'], $subject, $bodyText);
+        }
+    }
+
+    // Run Instant Smart Match SMTP Email Alerts (#2)
+    notifySmartMatchCandidates($pdo, [
+        'id'             => $newItemId,
+        'user_id'        => (int)$user['id'],
+        'type'           => $type,
+        'title'          => $title,
+        'item'           => $itemCat,
+        'color'          => $color,
+        'location'       => $location,
+        'description'    => $description,
+        'reporter_name'  => $reporterName,
+        'reporter_email' => $reporterEmail,
+    ]);
+
+    respond(['success' => true, 'id' => $newItemId], 201);
 }
 
 if ($action === '' && $method === 'PUT') {
@@ -842,7 +1020,6 @@ if ($action === '' && $method === 'PUT') {
         respond(['error' => 'You do not have permission to mark this item as claimed.'], 403);
     }
 
-    // Found items must go through Claim Approval + 4-digit Handover PIN verification unless overridden by an admin
     if ($item['type'] === 'found' && !$isAdmin) {
         respond(['error' => 'Found items must be resolved by approving a claim and verifying the 4-digit Handover PIN.'], 400);
     }
@@ -852,7 +1029,6 @@ if ($action === '' && $method === 'PUT') {
         $upd = $pdo->prepare("UPDATE items SET status = 'resolved', resolved_at = COALESCE(resolved_at, NOW()) WHERE id = ?");
         $upd->execute([$id]);
 
-        // Close out any leftover pending claims on this item
         $closeClaims = $pdo->prepare("UPDATE claims SET status = 'rejected' WHERE item_id = ? AND status = 'pending'");
         $closeClaims->execute([$id]);
 
@@ -886,7 +1062,6 @@ if ($action === '' && $method === 'DELETE') {
         respond(['error' => 'You do not have permission to delete this report.'], 403);
     }
 
-    // Permanently delete associated image file from uploads/
     if (!empty($item['image_url'])) {
         deleteItemImage($item['image_url']);
     }
@@ -894,6 +1069,108 @@ if ($action === '' && $method === 'DELETE') {
     $del = $pdo->prepare("DELETE FROM items WHERE id = ?");
     $del->execute([$id]);
 
+    respond(['success' => true]);
+}
+
+/* ---------------- FEEDBACK & SUGGESTIONS ---------------- */
+function ensureFeedbackTable(PDO $pdo): void {
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS feedback (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            user_id INT NULL,
+            name VARCHAR(120) NOT NULL,
+            email VARCHAR(190) NOT NULL,
+            category VARCHAR(40) NOT NULL DEFAULT 'other',
+            rating TINYINT UNSIGNED NULL,
+            message TEXT NOT NULL,
+            status ENUM('new', 'reviewed') NOT NULL DEFAULT 'new',
+            ip_address VARCHAR(45) NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    ");
+}
+
+if ($action === 'submit_feedback' && $method === 'POST') {
+    ensureFeedbackTable($pdo);
+    $user     = currentUser();
+    $body     = getJsonBody();
+    $name     = trim((string)($user['name'] ?? ($body['name'] ?? 'Anonymous')));
+    $email    = strtolower(trim((string)($user['email'] ?? ($body['email'] ?? 'guest@reclaimx.local'))));
+    $category = trim((string)($body['category'] ?? 'other'));
+    $rating   = isset($body['rating']) && $body['rating'] !== '' ? (int)$body['rating'] : null;
+    $message  = trim((string)($body['message'] ?? ''));
+
+    if ($name === '') $name = 'Anonymous';
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) $email = 'guest@reclaimx.local';
+
+    if ($rating !== null && ($rating < 1 || $rating > 5)) {
+        $rating = null;
+    }
+
+    if ($rating === null && $message === '') {
+        respond(['error' => 'Please select a star rating or enter a comment.'], 400);
+    }
+
+    $allowedCats = ['other', 'suggestion', 'bug', 'ui'];
+    if (!in_array($category, $allowedCats, true)) {
+        $category = 'other';
+    }
+
+    $ins = $pdo->prepare("
+        INSERT INTO feedback (user_id, name, email, category, rating, message, status, ip_address)
+        VALUES (?, ?, ?, ?, ?, ?, 'new', ?)
+    ");
+    $ins->execute([
+        $user ? (int)$user['id'] : null,
+        $name,
+        $email,
+        $category,
+        $rating,
+        $message,
+        getClientIp(),
+    ]);
+
+    respond(['success' => true, 'message' => 'Thank you! Your feedback has been submitted.'], 201);
+}
+
+if ($action === 'feedback_list' && $method === 'GET') {
+    requireAdmin();
+    ensureFeedbackTable($pdo);
+    $stmt = $pdo->query("
+        SELECT id, user_id, name, email, category, rating, message, status, created_at
+        FROM feedback
+        ORDER BY (status = 'reviewed') ASC, created_at DESC, id DESC
+        LIMIT 200
+    ");
+    respond($stmt->fetchAll());
+}
+
+if ($action === 'update_feedback' && $method === 'PUT') {
+    requireAdmin();
+    ensureFeedbackTable($pdo);
+    $body   = getJsonBody();
+    $id     = (int)($body['id'] ?? 0);
+    $status = (string)($body['status'] ?? '');
+
+    if ($id <= 0 || !in_array($status, ['new', 'reviewed'], true)) {
+        respond(['error' => 'Invalid feedback update request.'], 400);
+    }
+
+    $upd = $pdo->prepare("UPDATE feedback SET status = ? WHERE id = ?");
+    $upd->execute([$status, $id]);
+    respond(['success' => true]);
+}
+
+if ($action === 'delete_feedback' && $method === 'DELETE') {
+    requireAdmin();
+    ensureFeedbackTable($pdo);
+    $body = getJsonBody();
+    $id   = (int)($body['id'] ?? 0);
+
+    if ($id <= 0) respond(['error' => 'Invalid feedback ID.'], 400);
+
+    $del = $pdo->prepare("DELETE FROM feedback WHERE id = ?");
+    $del->execute([$id]);
     respond(['success' => true]);
 }
 
