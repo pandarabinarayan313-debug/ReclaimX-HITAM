@@ -3,19 +3,24 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self';">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://unpkg.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self';">
     <title>ReclaimX HITAM — Cloud Belongings Portal</title>
     <meta name="description" content="ReclaimX HITAM is the official campus lost and found portal for Hyderabad Institute of Technology and Management students. Report lost items, verify ownership with 4-digit Handover PINs, and earn Campus Hero Karma.">
 
     <!-- FAVICON & SITE ICON -->
-    <link rel="icon" type="image/png" href="logo.png" sizes="96x96">
-    <link rel="apple-touch-icon" href="logo.png">
+    <link rel="icon" type="image/png" sizes="1200x1200" href="/assets/logo.png">
+    <link rel="apple-touch-icon" href="/assets/logo.png">
+    
+    <!-- INLINE SVG FAVICON -->
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23d4af37' stroke='%23050505' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67 0C7.5 20.5 4 18 4 13V6l8-3 8 3z'/><path d='m9 12 2 2 4-4'/></svg>">
 
     <!-- Pinned Lucide Icons -->
     <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js" crossorigin="anonymous" defer></script>
     <!-- Pinned QR Code Generator + Graceful Fallback -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" crossorigin="anonymous" defer onerror="window.__qrUnavailable=true"></script>
-
+    <!-- HEIC to JPEG/WebP Converter for iPhone Photos -->
+    <script src="https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js" crossorigin="anonymous" defer></script>
+    
     <style>
         :root {
             /* Default Theme: Obsidian & Majestic Gold */
@@ -1912,7 +1917,7 @@
 
             <footer style="margin-top: 44px; padding-top: 20px; border-top: 1px solid var(--border-subtle); text-align: center; font-size: 12px;" class="text-muted">
                 <p style="margin: 0;">
-                    ReclaimX &copy; 2026 &bull; Cloud Belongings Portal &bull;
+                    ReclaimX &copy; 2026 &bull; Cloud Belongings Portal &bull; All Rights Reserved &bull;
                     <button type="button" onclick="openFeedbackModal()" class="text-admin" style="background: none; border: none; padding: 0; font-size: 12px; font-weight: 600; text-decoration: underline;">Send Feedback</button>
                 </p>
                 <p style="margin: 4px 0 0; font-size: 11px;">Developed with <span class="text-lost">&#10084;</span> by <span class="text-brand" style="font-weight: 600;">Team InfernoX</span></p>
@@ -3596,6 +3601,26 @@
         async function compressImageFile(file, maxDim = 1280, quality = 0.80) {
             if (!file) return null;
 
+            // Convert iPhone .heic / .heif images to JPEG first so <canvas> can compress them to WebP
+            const isHeic =
+                file.type === 'image/heic' ||
+                file.type === 'image/heif' ||
+                /\.(heic|heif)$/i.test(file.name || '');
+
+            if (isHeic) {
+                if (typeof window.heic2any !== 'function') {
+                    throw new Error('HEIC converter failed to load. Check your internet connection.');
+                }
+                const converted = await window.heic2any({
+                    blob: file,
+                    toType: 'image/jpeg',
+                    quality: 0.85
+                });
+                const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
+                const jpgName = (file.name || 'photo.heic').replace(/\.(heic|heif)$/i, '.jpg');
+                file = new File([jpegBlob], jpgName, { type: 'image/jpeg' });
+            }
+
             const renderToCompressedBlob = (source, width, height) => {
                 if (width > maxDim || height > maxDim) {
                     const ratio = Math.min(maxDim / width, maxDim / height);
@@ -4586,10 +4611,13 @@
             startGlobalBuffer('Submitting report & checking Smart Matches...');
 
             try {
-                const rawFile = selectedImageFile || document.getElementById('form-image').files[0] || document.getElementById('form-camera').files[0];
+               	const rawFile = selectedImageFile || document.getElementById('form-image').files[0] || document.getElementById('form-camera').files[0];
                 if (rawFile) {
-                    submitBtn.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;"><span class="btn-spinner"></span><span>Compressing photo...</span></span>`;
-                    document.getElementById('global-loader-text').innerText = 'Compressing photo to WebP...';
+                    const isHeic = /\.(heic|heif)$/i.test(rawFile.name || '') || rawFile.type === 'image/heic' || rawFile.type === 'image/heif';
+                    submitBtn.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;"><span class="btn-spinner"></span><span>${isHeic ? 'Converting HEIC...' : 'Compressing photo...'}</span></span>`;
+                    document.getElementById('global-loader-text').innerText = isHeic
+                        ? 'Converting iPhone HEIC photo to WebP...'
+                        : 'Compressing photo to WebP...';
                     const compressed = await compressImageFile(rawFile);
                     if (compressed) {
                         formData.append('image', compressed);

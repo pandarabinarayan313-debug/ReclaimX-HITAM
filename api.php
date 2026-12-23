@@ -307,17 +307,34 @@ function smtpSendCommand($socket, string $cmd, array $expectedCodes): bool {
     return in_array($code, $expectedCodes, true);
 }
 
-function sendNotificationMail(string $to, string $subject, string $bodyText): bool {
+function sendNotificationMail(string $to, string $subject, string $bodyContent, bool $isHtml = false): bool {
     if (!filter_var($to, FILTER_VALIDATE_EMAIL)) {
         return false;
     }
 
-    $fromEmail = defined('SMTP_USER') && SMTP_USER !== '' ? SMTP_USER : ('noreply' . CAMPUS_DOMAIN);
-    $fromName  = defined('SMTP_FROM_NAME') ? SMTP_FROM_NAME : 'ReclaimX Campus Portal';
+    if (!$isHtml) {
+        $safeSubject = htmlspecialchars($subject, ENT_QUOTES, 'UTF-8');
+        $safeBody    = nl2br(htmlspecialchars(trim($bodyContent), ENT_QUOTES, 'UTF-8'));
+
+        $bodyContent = "<div style='font-family: Arial, sans-serif; max-width: 480px; margin: auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px;'>
+            <h2 style='color: #818cf8; margin-top: 0;'>{$safeSubject}</h2>
+            <div style='background: #1e293b; border: 1px solid #334155; padding: 16px; border-radius: 8px; margin: 20px 0; color: #cbd5e1; font-size: 14px; line-height: 1.6;'>
+                {$safeBody}
+            </div>
+            <p style='color: #94a3b8; font-size: 12px; margin-bottom: 0;'>ReclaimX Campus Belongings Portal &bull; Automated Notification</p>
+        </div>";
+        $isHtml = true;
+    }
+
+    $fromEmail   = defined('SMTP_USER') && SMTP_USER !== '' ? SMTP_USER : ('noreply' . CAMPUS_DOMAIN);
+    $fromName    = defined('SMTP_FROM_NAME') ? SMTP_FROM_NAME : 'ReclaimX Campus Portal';
+    $contentType = $isHtml ? 'text/html; charset=UTF-8' : 'text/plain; charset=UTF-8';
 
     if (!defined('SMTP_HOST') || !defined('SMTP_PASS') || SMTP_PASS === '' || SMTP_PASS === 'xxxx xxxx xxxx xxxx') {
-        $headers = "From: {$fromName} <{$fromEmail}>\r\nContent-Type: text/plain; charset=UTF-8\r\n";
-        return @mail($to, $subject, $bodyText, $headers);
+        $headers  = "From: {$fromName} <{$fromEmail}>\r\n";
+        $headers .= "MIME-Version: 1.0\r\n";
+        $headers .= "Content-Type: {$contentType}\r\n";
+        return @mail($to, $subject, $bodyContent, $headers);
     }
 
     $host   = (string)SMTP_HOST;
@@ -376,9 +393,9 @@ function sendNotificationMail(string $to, string $subject, string $bodyText): bo
     $message .= "To: <{$to}>\r\n";
     $message .= "Subject: {$encodedSubject}\r\n";
     $message .= "MIME-Version: 1.0\r\n";
-    $message .= "Content-Type: text/plain; charset=UTF-8\r\n";
+    $message .= "Content-Type: {$contentType}\r\n";
     $message .= "Content-Transfer-Encoding: 8bit\r\n\r\n";
-    $message .= str_replace("\n.", "\n..", $bodyText) . "\r\n.";
+    $message .= str_replace("\n.", "\n..", $bodyContent) . "\r\n.";
 
     $sent = smtpSendCommand($socket, $message, [250]);
     smtpSendCommand($socket, 'QUIT', [221]);
@@ -388,11 +405,26 @@ function sendNotificationMail(string $to, string $subject, string $bodyText): bo
 }
 
 function sendOtpMail(string $to, string $otp, string $purpose): bool {
-    $subject = ($purpose === 'forgot_password')
-        ? 'ReclaimX Password Reset OTP'
-        : 'ReclaimX Account Verification OTP';
-    $bodyText = "Your ReclaimX 6-digit verification code is: {$otp}\r\n\r\nThis code expires in 10 minutes.";
-    return sendNotificationMail($to, $subject, $bodyText);
+    $isReset = ($purpose === 'forgot_password');
+    $subject = $isReset
+        ? 'Password Reset Verification Code - ReclaimX'
+        : 'Account Email Verification Code - ReclaimX';
+    $titleText = $isReset
+        ? 'Password Reset Request'
+        : 'Verify Your Campus Email';
+
+    $safeOtp = htmlspecialchars($otp, ENT_QUOTES, 'UTF-8');
+
+    $html = "<div style='font-family: Arial, sans-serif; max-width: 480px; margin: auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 12px;'>
+        <h2 style='color: #818cf8; margin-top: 0;'>{$titleText}</h2>
+        <p style='color: #cbd5e1; font-size: 14px;'>Use the 6-digit verification code below to continue on ReclaimX:</p>
+        <div style='background: #1e293b; border: 1px solid #334155; padding: 16px; text-align: center; border-radius: 8px; margin: 20px 0;'>
+            <span style='font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #34d399;'>{$safeOtp}</span>
+        </div>
+        <p style='color: #94a3b8; font-size: 12px;'>This code expires in 10 minutes. If you did not request this, please ignore this email.</p>
+    </div>";
+
+    return sendNotificationMail($to, $subject, $html, true);
 }
 
 /* ============================================================
